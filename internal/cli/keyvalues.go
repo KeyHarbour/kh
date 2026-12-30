@@ -173,43 +173,7 @@ func (o *kvCmdOpts) resolveEncryptionKey(_ config.Config, stderr io.Writer) (*[3
 	if keyFile == "" {
 		keyFile = os.Getenv("KH_ENCRYPTION_KEY_FILE")
 	}
-
-	if o.encrypt && keyFile != "" {
-		return nil, kherrors.ErrConflictingFlags.New("provide either --encrypt (uses KH_ENCRYPTION_KEY) or --encryption-key-file, not both")
-	}
-
-	if o.encrypt {
-		rawHex := os.Getenv("KH_ENCRYPTION_KEY")
-		if rawHex == "" {
-			return nil, kherrors.ErrMissingFlag.New("--encrypt requires KH_ENCRYPTION_KEY (or use --encryption-key-file)")
-		}
-		key, err := kvencrypt.ParseKey(strings.TrimSpace(rawHex))
-		if err != nil {
-			return nil, kherrors.ErrInvalidValue.Wrap(err.Error(), err)
-		}
-		return &key, nil
-	}
-
-	if keyFile == "" {
-		return nil, nil // encryption not requested
-	}
-
-	// Warn if the key file is readable by anyone other than the owner.
-	// A world- or group-readable key file silently compromises all encrypted values.
-	if fi, err := os.Stat(keyFile); err == nil {
-		if fi.Mode().Perm()&0o077 != 0 {
-			fmt.Fprintf(stderr, "warning: encryption key file %q has permissions %04o — expected 0400 or 0600\n", keyFile, fi.Mode().Perm())
-		}
-	}
-	data, err := os.ReadFile(keyFile)
-	if err != nil {
-		return nil, kherrors.ErrInvalidValue.Wrapf(err, "cannot read encryption key file: %s", err)
-	}
-	key, err := kvencrypt.ParseKey(strings.TrimSpace(string(data)))
-	if err != nil {
-		return nil, kherrors.ErrInvalidValue.Wrap(err.Error(), err)
-	}
-	return &key, nil
+	return resolveEncryptionKey(o.encrypt, keyFile, stderr)
 }
 
 // ── ls ────────────────────────────────────────────────────────────────────────

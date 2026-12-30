@@ -168,6 +168,34 @@ kh tf sync --from=local --local-path ./terraform.tfstate --kh-project <uuid> --k
 - TFC authentication uses `TF_API_TOKEN` or `TF_TOKEN_app_terraform_io` env vars (or `--tfc-src-token` / `--tfc-dest-token` flags).
 - `--lock` locks every KeyHarbour workspace the run reads from or writes to, before anything is listed, and releases them at the end. It needs `--kh-src-env` for a KeyHarbour source, and `--kh-workspace <workspace-uuid>` plus `--kh-env` for a KeyHarbour destination.
 
+#### Encrypted Backups
+
+`--encrypt` encrypts state files written to disk with AES-256-GCM, on your machine, before they are written. The key never reaches KeyHarbour. It uses the same key as `kh kv --encrypt`: `KH_ENCRYPTION_KEY`, `KH_ENCRYPTION_KEY_FILE`, or `--encryption-key-file`.
+
+```zsh
+# Generate a key and keep it apart from the backups
+openssl rand -hex 32 > ~/.kh/backup.key && chmod 600 ~/.kh/backup.key
+export KH_ENCRYPTION_KEY=$(cat ~/.kh/backup.key)
+
+# Back up a workspace to an encrypted file
+kh tf sync --from=keyharbour --kh-src-project <uuid> --kh-src-workspace <workspace-uuid> \
+  --to=local --local-out "./backups/{workspace}.tfstate.enc" --encrypt
+
+# Restore the backup into a workspace
+kh tf sync --from=local --local-path ./backups/prod.tfstate.enc --encrypt \
+  --kh-project <uuid> --kh-workspace <workspace-uuid>
+
+# Or pass the key as a file path (implies --encrypt)
+kh tf sync --from=local --local-path ./backups/prod.tfstate.enc --encryption-key-file ~/.kh/backup.key \
+  --kh-project <uuid> --kh-workspace <workspace-uuid>
+```
+
+- With `--to=local`, `kh` encrypts the output files. With `--from=local`, it decrypts the input files, and a directory source picks up `*.tfstate.enc` files only.
+- `--encrypt` needs exactly one local side: it refuses a run where both `--from` and `--to` are local, or neither is.
+- Without `--encrypt`, `kh` refuses to read an encrypted file, so an encrypted backup is never uploaded as state.
+- Files are written with `0600` permissions. A file has a versioned `KHENC` header, a random nonce and an authenticated ciphertext: a wrong key or a modified file fails decryption.
+- Keep the key apart from the backups and test a restore regularly. Without the key, a backup cannot be recovered.
+
 ---
 
 ### State Locking and Verification (`kh tf state`)
@@ -409,8 +437,8 @@ kh license users import members.csv
 | `KH_OUTPUT` | Default output format: `table` or `json` |
 | `KH_DEBUG` | Set to `1` for verbose debug logs |
 | `KH_INSECURE` | Set to `1` to skip TLS certificate verification (dev/test only) |
-| `KH_ENCRYPTION_KEY` | Hex-encoded 256-bit AES key for client-side KV encryption (used with `--encrypt`) |
-| `KH_ENCRYPTION_KEY_FILE` | Path to a file containing the hex-encoded 256-bit AES key (used with `--encryption-key-file`) |
+| `KH_ENCRYPTION_KEY` | Hex-encoded 256-bit AES key for client-side encryption of KV values and `kh tf sync` backups (used with `--encrypt`) |
+| `KH_ENCRYPTION_KEY_FILE` | Path to a file containing the hex-encoded 256-bit AES key (used with `--encryption-key-file`, and by `kh tf sync --encrypt` when `KH_ENCRYPTION_KEY` is not set) |
 
 Priority order: config file < environment variable < CLI flag.
 

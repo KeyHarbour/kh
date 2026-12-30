@@ -1,3 +1,25 @@
+## v1.17.0 (2026-12-30)
+
+### Features
+* add --encrypt to kh tf sync for encrypted local backups (ca6ed3d)
+
+### Encrypted backups
+* `kh tf sync --encrypt` encrypts the files written with `--to=local` and decrypts the files read with `--from=local`, with AES-256-GCM on your machine. The key never reaches KeyHarbour.
+* The key comes from `KH_ENCRYPTION_KEY`, `KH_ENCRYPTION_KEY_FILE` or `--encryption-key-file`, the same sources as `kh kv --encrypt`. Generate one with `openssl rand -hex 32`.
+* With `--encrypt`, a directory source picks up `*.tfstate.enc` files. Without it, kh refuses to read an encrypted file, so a backup is never uploaded as state.
+
+```zsh
+kh tf sync --from=keyharbour --kh-src-project <uuid> --kh-src-workspace <workspace-uuid> \
+  --to=local --local-out "./backups/{workspace}.tfstate.enc" --encrypt
+kh tf sync --from=local --local-path ./backups/prod.tfstate.enc --encrypt \
+  --kh-project <uuid> --kh-workspace <workspace-uuid>
+```
+
+### Maintenance
+* bump Go toolchain to go1.26.12 (29287c3)
+
+---
+
 ## v1.16.0 (2026-11-16)
 
 ### Upgrade notes
