@@ -18,6 +18,7 @@ import (
 	"github.com/KeyHarbour/kh/internal/logging"
 	"github.com/KeyHarbour/kh/internal/output"
 	"github.com/KeyHarbour/kh/internal/state"
+	"github.com/KeyHarbour/kh/internal/stateencrypt"
 	"github.com/KeyHarbour/kh/internal/workerpool"
 
 	"github.com/spf13/cobra"
@@ -65,6 +66,10 @@ func newSyncCmd() *cobra.Command {
 	var concurrency int
 	var idempotencyKey string
 
+	// Encryption of local files
+	var encrypt bool
+	var encryptionKeyFile string
+
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Sync Terraform state between backends",
@@ -96,6 +101,22 @@ Examples:
 
   # Dry-run: preview what would be synced
   kh tf sync --from=tfc --tfc-src-org=my-org --tfc-src-workspace=ws --kh-project=<uuid> --dry-run
+
+  # Back up a KeyHarbour workspace to an encrypted file (key in KH_ENCRYPTION_KEY)
+  kh tf sync --from=keyharbour --kh-src-project=<uuid> --kh-src-workspace=prod \
+    --to=local --local-out=./backups/{workspace}.tfstate.enc --encrypt
+
+  # Restore an encrypted backup into a workspace
+  kh tf sync --from=local --local-path=./backups/prod.tfstate.enc --encrypt \
+    --kh-project=<uuid> --kh-workspace=prod
+
+Encryption (--encrypt or --encryption-key-file):
+  Local files are encrypted with AES-256-GCM on this machine. With --to=local the
+  output files are encrypted; with --from=local the input files are decrypted, and
+  a directory source picks up *.tfstate.enc files. The key is 64 hex characters
+  (256 bits), read from KH_ENCRYPTION_KEY, KH_ENCRYPTION_KEY_FILE or
+  --encryption-key-file, and never leaves this machine. Generate one with:
+  openssl rand -hex 32
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.LoadWithEnv()
@@ -115,6 +136,24 @@ Examples:
 			// Default destination to keyharbour for backward compatibility
 			if to == "" {
 				to = "keyharbour"
+			}
+
+			// Encryption applies to local files only, in one direction per run.
+			var encKey *[32]byte
+			if encrypt || encryptionKeyFile != "" {
+				switch {
+				case from == "local" && to == "local":
+					return kherrors.ErrInvalidValue.New("--encrypt cannot be used when both --from and --to are local: run one sync to decrypt, another to encrypt")
+				case from != "local" && to != "local":
+					return kherrors.ErrInvalidValue.New("--encrypt applies to local files: use it with --to=local (encrypt a backup) or --from=local (restore one)")
+				}
+				encKey, err = resolveSyncEncryptionKey(encrypt, encryptionKeyFile, cmd.ErrOrStderr())
+				if err != nil {
+					return err
+				}
+				if to == "local" && !strings.HasSuffix(outPath, ".enc") {
+					fmt.Fprintf(cmd.ErrOrStderr(), "warning: name encrypted backups *%s so a directory restore picks them up\n", stateencrypt.Extension)
+				}
 			}
 
 			// Setup workspace pattern regex if provided
@@ -137,7 +176,11 @@ Examples:
 				if localPath == "" {
 					return kherrors.ErrMissingFlag.New("--local-path is required for --from=local")
 				}
-				r = backend.NewLocalReader(localPath, wsRE)
+				lr := backend.NewLocalReader(localPath, wsRE)
+				if encKey != nil {
+					lr.Suffix = stateencrypt.Extension
+				}
+				r = lr
 			case "http":
 				if httpURL == "" {
 					return kherrors.ErrMissingFlag.New("--http-url is required for --from=http")
@@ -275,6 +318,11 @@ Examples:
 				}
 			}
 
+			// --http-dest-url is a single URL: several states would overwrite each other.
+			if to == "http" && len(objs) > 1 {
+				return kherrors.ErrInvalidValue.Newf("--to=http writes to a single URL but the source has %d states; sync them one at a time", len(objs))
+			}
+
 			if to == "local" && len(objs) > 1 {
 				paths := map[string]struct{}{}
 				for _, obj := range objs {
@@ -297,6 +345,7 @@ Examples:
 					"count":       len(objs),
 					"dry_run":     true,
 					"concurrency": concurrency,
+					"encrypted":   encKey != nil,
 				}
 				if to == "keyharbour" && destProj != nil {
 					summary["project"] = destProj.Name
@@ -347,6 +396,19 @@ Examples:
 					}
 				}
 
+				// Decrypt local input. Never forward an encrypted file as state.
+				if from == "local" {
+					switch {
+					case encKey != nil:
+						data, err = stateencrypt.Decrypt(*encKey, data)
+						if err != nil {
+							return fmt.Errorf("cannot decrypt: %w", err)
+						}
+					case stateencrypt.IsEncrypted(data):
+						return fmt.Errorf("file is an encrypted backup: add --encrypt (KH_ENCRYPTION_KEY) or --encryption-key-file")
+					}
+				}
+
 				// Determine write key based on destination
 				writeKey := obj.Key
 				switch to {
@@ -370,11 +432,24 @@ Examples:
 					if err != nil {
 						return fmt.Errorf("invalid --local-out path: %w", err)
 					}
+				case "http":
+					// An empty key makes the writer use --http-dest-url. The source
+					// key is a local path or the source URL, never the destination.
+					writeKey = ""
+				}
+
+				// Encrypt local output
+				payload := data
+				if to == "local" && encKey != nil {
+					payload, err = stateencrypt.Encrypt(*encKey, data)
+					if err != nil {
+						return fmt.Errorf("cannot encrypt: %w", err)
+					}
 				}
 
 				// Write
-				logging.Debugf("Writing %s to %s (key=%s, %d bytes)", obj.Key, to, writeKey, len(data))
-				written, err := w.Put(ctx, writeKey, data, overwrite)
+				logging.Debugf("Writing %s to %s (key=%s, %d bytes, encrypted=%t)", obj.Key, to, writeKey, len(payload), encKey != nil && to == "local")
+				written, err := w.Put(ctx, writeKey, payload, overwrite)
 				if err != nil {
 					return fmt.Errorf("failed to write %s: %w", writeKey, err)
 				}
@@ -406,12 +481,13 @@ Examples:
 			}
 
 			summary := map[string]interface{}{
-				"action":  "sync",
-				"from":    from,
-				"to":      to,
-				"total":   len(objs),
-				"success": successes,
-				"failed":  len(failures),
+				"action":    "sync",
+				"from":      from,
+				"to":        to,
+				"total":     len(objs),
+				"success":   successes,
+				"failed":    len(failures),
+				"encrypted": encKey != nil,
 			}
 			if len(failures) > 0 {
 				summary["failures"] = failures
@@ -501,6 +577,8 @@ Examples:
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Parallelism for operations (defaults from KH_CONCURRENCY)")
 	cmd.Flags().StringVar(&idempotencyKey, "http-idempotency-key", "", "Idempotency-Key header (for --to=http)")
 	cmd.Flags().BoolVar(&genBackend, "kh-gen-backend", false, "Write kh_backend.tf.sample after a successful sync to keyharbour")
+	cmd.Flags().BoolVar(&encrypt, "encrypt", false, "Encrypt --to=local output or decrypt --from=local input with AES-256-GCM (key from KH_ENCRYPTION_KEY or KH_ENCRYPTION_KEY_FILE)")
+	cmd.Flags().StringVar(&encryptionKeyFile, "encryption-key-file", "", "Path to a file holding the hex-encoded 256-bit key; implies --encrypt")
 	cmd.Flags().StringVar(&destEnv, "kh-env", "", "Destination environment name, used by --lock and in the --kh-gen-backend address (for --to=keyharbour)")
 
 	return cmd
