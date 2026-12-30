@@ -51,3 +51,29 @@ func TestLocalWriterPut(t *testing.T) {
 		t.Fatalf("invalid object: %+v", obj)
 	}
 }
+
+func TestLocalReader_SuffixSelectsFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"plain.tfstate", "backup.tfstate.enc", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		suffix string
+		want   string
+	}{
+		{"", "plain.tfstate"},
+		{".tfstate.enc", "backup.tfstate.enc"},
+	}
+	for _, tt := range tests {
+		r := &LocalReader{Path: dir, Suffix: tt.suffix}
+		objs, err := r.List(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(objs) != 1 || filepath.Base(objs[0].Key) != tt.want {
+			t.Fatalf("Suffix %q listed %+v, want only %s", tt.suffix, objs, tt.want)
+		}
+	}
+}

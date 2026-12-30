@@ -8,11 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 type LocalReader struct {
 	Path             string // file or directory
 	WorkspacePattern *regexp.Regexp
+	// Suffix selects the files picked up when Path is a directory.
+	// Empty means ".tfstate"; encrypted backups use ".tfstate.enc".
+	Suffix string
 }
 
 func NewLocalReader(path string, workspacePattern *regexp.Regexp) *LocalReader {
@@ -33,7 +37,11 @@ func (r *LocalReader) List(ctx context.Context) ([]Object, error) {
 		objs = append(objs, obj)
 		return objs, nil
 	}
-	// Walk directory, pick *.tfstate
+	suffix := r.Suffix
+	if suffix == "" {
+		suffix = ".tfstate"
+	}
+	// Walk directory, pick files ending with suffix
 	err = filepath.WalkDir(r.Path, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -41,7 +49,7 @@ func (r *LocalReader) List(ctx context.Context) ([]Object, error) {
 		if d.IsDir() {
 			return nil
 		}
-		if filepath.Ext(d.Name()) == ".tfstate" {
+		if strings.HasSuffix(d.Name(), suffix) {
 			obj, ierr := r.inspectFile(p)
 			if ierr != nil {
 				return ierr
